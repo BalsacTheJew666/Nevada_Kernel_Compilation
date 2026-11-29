@@ -1,0 +1,515 @@
+name: Nevada GKI (Google source) + NetHunter kernel build
+
+on:
+  push:
+    branches: [feat/gki-nethunter]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nevada-gki-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-stock-kernel:
+    name: Compile GKI kernel from Google source (DO NOT FLASH untested)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    permissions:
+      contents: read
+    env:
+      # The device's stock kernel is Google's GKI build ab14563692 from AOSP
+      # kernel/common at 9b2308ac0ad6 (android13-5.15-2025-05), NOT Motorola's kernel-mtk.
+      SRC_URL: https://android.googlesource.com/kernel/common
+      SRC_REPO: android.googlesource.com/kernel/common
+      SRC_BRANCH: android13-5.15-2025-05
+      SRC_SHA: 9b2308ac0ad616788fb57ba688aa07f0ff221355
+      MOTO_SOURCE_NOTE: MotorolaMobilityLLC/kernel-mtk@0fa176ca built kernels hang at the Motorola logo on device (2026-11-28)
+      NETHUNTER: "0"  # phase 1: clean baseline; NetHunter added after this boots
+      CONFIG_REPO: BalsacTheJew666/nevada-nethunter-baseline-xt2615
+      CONFIG_BLOB_SHA: 21996d53d1dc7ee0c7f4e037b8fdb3276108db83
+      EXPECTED_CONFIG_SHA256: e3cdaf997a7e2eb70e441944bdfd9af359aa82e8a2d5cb9534d2bce5fcd4a78a
+      ANDROID_CLANG_COMMIT: 56fc36f789871f93ae5c6c038c76e5bf10b5d9a6
+      STOCK_KERNELRELEASE: 5.15.180-android13-8-00018-g9b2308ac0ad6-ab14563692
+      MAGISK_TAG: v31.1
+      MAGISK_APK_SHA256: 89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7
+    steps:
+      - name: Checkout build definitions
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Initialize reports and verify device metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reports out configs
+          cat > reports/BUILD-STATUS.txt <<'EOF'
+          XT2615-1 / NEVADA — compile-only stock kernel image.
+          This job does not create a boot.img, vendor_boot.img, dtbo.img, installer, or flashable package.
+          Do not flash this artifact. No runtime boot validation has been performed.
+          KernelSU-Next is NOT built in (use LKM mode on stock init_boot). NetHunter options only when NETHUNTER=1.
+          EOF
+          cat device/device-baseline.txt | tee reports/device-baseline.txt
+          {
+            echo "Source repository: ${SRC_REPO}"
+            echo "Source branch: ${SRC_BRANCH}"
+            echo "Pinned source commit: ${SRC_SHA}"
+            echo "Private stock config blob: ${CONFIG_BLOB_SHA}"
+            echo "Android Clang source commit: ${ANDROID_CLANG_COMMIT}"
+          } | tee reports/build-inputs.txt
+          test -s device/device-baseline.txt
+          grep -Fq "Model: nevada" device/device-baseline.txt
+          grep -Fq "Firmware: W1WNS36.18-114-1" device/device-baseline.txt
+
+      - name: Install host build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl dwarves flex gcc-aarch64-linux-gnu \
+            git libelf-dev libncurses-dev libssl-dev make python3 rsync \
+            xz-utils zstd file
+          {
+            clang --version || true
+            gcc --version
+            make --version
+            df -h "${GITHUB_WORKSPACE}"
+            free -h
+          } 2>&1 | tee reports/host-before-cleanup.txt
+
+      - name: Reclaim unused hosted-runner SDK space
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This affects only the disposable GitHub-hosted VM.
+          for d in /usr/share/dotnet /usr/local/lib/android/sdk /opt/ghc /usr/local/share/powershell; do
+            if [ -d "$d" ]; then
+              sudo rm -rf -- "$d"
+              echo "Removed unused runner directory: $d"
+            fi
+          done
+          {
+            echo "=== Available storage ==="
+            df -h "${GITHUB_WORKSPACE}"
+            echo "=== Memory ==="
+            free -h
+            echo "=== CPU ==="
+            nproc
+          } 2>&1 | tee reports/runner-resources.txt
+
+      - name: Fetch immutable stock configuration from private baseline repository
+        shell: bash
+        env:
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PRIVATE_REPO_TOKEN:-}" ]; then
+            echo "::error::PRIVATE_REPO_TOKEN is missing. Add a fine-grained token with Contents: read on ${CONFIG_REPO}."
+            exit 1
+          fi
+          body="$(mktemp)"
+          trap 'rm -f "$body"' EXIT
+          status="$(curl --silent --show-error --location \
+            --output "$body" --write-out '%{http_code}' \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $PRIVATE_REPO_TOKEN" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${CONFIG_REPO}/git/blobs/${CONFIG_BLOB_SHA}")"
+          if [ "$status" != 200 ]; then
+            echo "::error::Private stock-config fetch failed (HTTP $status). The token value was not printed."
+            exit 1
+          fi
+          python3 - "$body" "$CONFIG_BLOB_SHA" configs/nevada-stock.config.gz <<'PY'
+          import base64, hashlib, json, pathlib, sys
+          response = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          expected = sys.argv[2]
+          if response.get("sha") != expected:
+              raise SystemExit("GitHub returned a different stock-config blob SHA")
+          payload = base64.b64decode(response["content"])
+          git_sha = hashlib.sha1(b"blob %d\0" % len(payload) + payload).hexdigest()
+          if git_sha != expected:
+              raise SystemExit("Downloaded stock-config bytes do not match the pinned Git blob SHA")
+          destination = pathlib.Path(sys.argv[3])
+          destination.parent.mkdir(parents=True, exist_ok=True)
+          destination.write_bytes(payload)
+          print("Pinned stock config downloaded and Git-blob SHA verified:", git_sha)
+          PY
+          gzip -t configs/nevada-stock.config.gz
+          gzip -dc configs/nevada-stock.config.gz > out/.config
+          actual_config_sha="$(sha256sum out/.config | awk '{print $1}')"
+          echo "Decompressed stock config SHA256: $actual_config_sha" | tee reports/stock-config-sha256.txt
+          test "$actual_config_sha" = "$EXPECTED_CONFIG_SHA256" || {
+            echo "::error::The stock .config does not match the SHA256 recorded in device/device-baseline.txt."
+            exit 1
+          }
+          grep -qx 'CONFIG_MODULES=y' out/.config
+          grep -qx 'CONFIG_CC_IS_CLANG=y' out/.config
+
+      - name: Fetch Google GKI source at the exact pinned commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q kernel-5.15
+          git -C kernel-5.15 remote add origin "$SRC_URL"
+          git -C kernel-5.15 -c protocol.version=2 fetch --depth=1 origin "$SRC_SHA"
+          git -C kernel-5.15 checkout --detach FETCH_HEAD
+          actual="$(git -C kernel-5.15 rev-parse HEAD)"
+          printf 'Expected: %s\nActual:   %s\n' "$SRC_SHA" "$actual" | tee reports/source-identity.txt
+          test "$actual" = "$SRC_SHA"
+          test -f kernel-5.15/Makefile
+          test -f kernel-5.15/build.config.gki.aarch64
+          grep -q '^VERSION = 5$' kernel-5.15/Makefile
+          grep -q '^PATCHLEVEL = 15$' kernel-5.15/Makefile
+          grep -q '^SUBLEVEL = 180$' kernel-5.15/Makefile
+          git -C kernel-5.15 status --short
+
+      - name: Materialize pinned GKI ABI whitelist for stock config
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import re
+          import subprocess
+
+          SRC_SHA = os.environ["SRC_SHA"]
+          SRC_REPO = os.environ["SRC_REPO"]
+
+          config = pathlib.Path("out/.config").read_text().splitlines()
+          entries = [line for line in config if line.startswith('CONFIG_UNUSED_KSYMS_WHITELIST=')]
+          if len(entries) != 1:
+              raise SystemExit(f"Expected exactly one UNUSED_KSYMS_WHITELIST setting, found {len(entries)}")
+          match = re.fullmatch(r'CONFIG_UNUSED_KSYMS_WHITELIST="([^"]+)"', entries[0])
+          if not match:
+              raise SystemExit("Whitelist setting is not a simple quoted path")
+          configured_path = match.group(1)
+          expected_path = "/mnt/disks/build-disk/src/android/common-android13-5.15-2025-05/out/android13-5.15/common/abi_symbollist.raw"
+          if configured_path != expected_path:
+              raise SystemExit(f"Unexpected whitelist path in pinned config: {configured_path}")
+
+          # The device runs Google's GKI build (ab14563692), whose whitelist is built from
+          # build.config.gki.aarch64: KMI_SYMBOL_LIST plus every ADDITIONAL_KMI_SYMBOL_LISTS
+          # entry. Using only abi_gki_aarch64_mtk trims exports stock vendor modules need.
+          gki_config = pathlib.Path("kernel-5.15/build.config.gki.aarch64").read_text()
+          main_list = re.search(r'^KMI_SYMBOL_LIST=(\S+)$', gki_config, re.M)
+          extra = re.search(r'^ADDITIONAL_KMI_SYMBOL_LISTS="([^"]*)"', gki_config, re.M)
+          if not main_list or not extra:
+              raise SystemExit("build.config.gki.aarch64 lacks KMI_SYMBOL_LIST or ADDITIONAL_KMI_SYMBOL_LISTS")
+          list_files = [main_list.group(1)] + extra.group(1).split()
+          if "android/abi_gki_aarch64_mtk" not in list_files:
+              raise SystemExit("GKI symbol lists unexpectedly omit android/abi_gki_aarch64_mtk")
+
+          symbols = []
+          blobs = []
+          for rel in list_files:
+              for line in pathlib.Path("kernel-5.15", rel).read_text().splitlines():
+                  text = line.strip()
+                  if not text or text.startswith("#") or text.startswith("["):
+                      continue
+                  symbols.append(text.split()[0])
+              blob = subprocess.check_output(["git", "-C", "kernel-5.15", "rev-parse", f"{SRC_SHA}:{rel}"], text=True).strip()
+              blobs.append(f"  {rel} {blob}")
+          invalid = [symbol for symbol in symbols if not re.fullmatch(r"[A-Za-z0-9_.$]+", symbol)]
+          if invalid:
+              raise SystemExit(f"Invalid ABI symbol names found: {invalid[:5]}")
+          unique_symbols = sorted(set(symbols))
+          if len(unique_symbols) < 5000:
+              raise SystemExit(f"Refusing suspiciously small GKI ABI whitelist: {len(unique_symbols)} symbols")
+
+          raw = ("\n".join(unique_symbols) + "\n").encode()
+          pathlib.Path("abi").mkdir(exist_ok=True)
+          pathlib.Path("abi/abi_symbollist.raw").write_bytes(raw)
+          report = [
+              "ABI whitelist provenance",
+              f"Source repository: {SRC_REPO}",
+              f"Source commit: {SRC_SHA}",
+              "Source: build.config.gki.aarch64 KMI_SYMBOL_LIST + ADDITIONAL_KMI_SYMBOL_LISTS (union, as the GKI build does)",
+              f"Lists used ({len(list_files)}):",
+              *blobs,
+              f"Source entries: {len(symbols)}",
+              f"Unique symbols materialized: {len(unique_symbols)}",
+              f"Raw whitelist SHA256: {hashlib.sha256(raw).hexdigest()}",
+              f"Configured absolute path: {configured_path}",
+              "The stock .config was not edited; this file materializes the GKI KMI whitelist at the path it expects.",
+              "",
+          ]
+          pathlib.Path("reports/abi-whitelist-provenance.txt").write_text("\n".join(report))
+          print("\n".join(report))
+          PY
+          whitelist_path="/mnt/disks/build-disk/src/android/common-android13-5.15-2025-05/out/android13-5.15/common/abi_symbollist.raw"
+          sudo install -D -m 0644 abi/abi_symbollist.raw "$whitelist_path"
+          sudo test -s "$whitelist_path"
+          sudo cmp --silent abi/abi_symbollist.raw "$whitelist_path"
+          sha256sum out/.config | tee reports/config-before-build-sha256.txt
+          test "$(sha256sum out/.config | awk '{print $1}')" = "$EXPECTED_CONFIG_SHA256"
+          echo "Pinned GKI ABI whitelist installed and verified at the exact path required by the stock config." | tee -a reports/abi-whitelist-provenance.txt
+
+      - name: Install pinned Android Clang 14.0.7 and LLD 14
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_dir="${RUNNER_TEMP}/android-llvm"
+          mkdir -p "$tool_dir"
+          git -C "$tool_dir" init -q
+          git -C "$tool_dir" remote add origin \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+          git -C "$tool_dir" -c protocol.version=2 fetch --depth=1 --filter=blob:none \
+            origin "$ANDROID_CLANG_COMMIT"
+          git -C "$tool_dir" sparse-checkout init --cone
+          git -C "$tool_dir" sparse-checkout set clang-r450784e
+          git -C "$tool_dir" checkout --detach FETCH_HEAD
+          test "$(git -C "$tool_dir" rev-parse HEAD)" = "$ANDROID_CLANG_COMMIT"
+          clang_bin="$tool_dir/clang-r450784e/bin"
+          test -x "$clang_bin/clang"
+          test -x "$clang_bin/ld.lld"
+          "$clang_bin/clang" --version | tee reports/clang-version.txt
+          "$clang_bin/ld.lld" --version | tee reports/lld-version.txt
+          grep -Fq 'clang version 14.0.7' reports/clang-version.txt
+          grep -Eq '^LLD 14\.' reports/lld-version.txt
+          echo "$clang_bin" >> "$GITHUB_PATH"
+
+      - name: Pin kernel release string to the stock firmware's
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Shallow clone cannot reproduce Google's -android13-8-00018-...-ab14563692 suffix;
+          # pin it so uname -r and module vermagic match stock exactly.
+          f=kernel-5.15/scripts/setlocalversion
+          suffix="${STOCK_KERNELRELEASE#5.15.180}"
+          test "$(tail -n1 "$f")" = 'echo "$res"'
+          sed -i '$ s|^echo "\$res"$|echo "'"$suffix"'"|' "$f"
+          tail -n1 "$f" | tee reports/localversion-pin.txt
+          grep -qF "echo \"$suffix\"" "$f"
+
+      - name: Override full LTO with ThinLTO (deviates from stock config)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Full-LTO vmlinux.o link gets the 16 GB hosted runner killed even with swap.
+          # ThinLTO keeps CFI working and links in far less memory. This is the ONLY
+          # intentional deviation from the captured stock config.
+          grep -qx 'CONFIG_LTO_CLANG_FULL=y' out/.config
+          kernel-5.15/scripts/config --file out/.config \
+            --disable LTO_CLANG_FULL --enable LTO_CLANG_THIN
+          {
+            echo "Deviation from stock config: CONFIG_LTO_CLANG_FULL -> CONFIG_LTO_CLANG_THIN"
+            grep -E '^(# )?CONFIG_LTO' out/.config
+          } | tee reports/config-deviations.txt
+
+      - name: Trust Google's GKI module-signing cert (keeps system_dlkm modules verifying)
+        shell: bash
+        env:
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Our build signs with its own random key. Under CONFIG_MODULE_SIG_PROTECT,
+          # Google-signed system_dlkm modules (zram, zsmalloc) would then count as
+          # unsigned and be refused their protected exports. Adding Google's PUBLIC
+          # cert (extracted from the stock Image) to the trusted keyring avoids that.
+          mkdir -p keys
+          curl -fsSL -H "Authorization: Bearer $PRIVATE_REPO_TOKEN" -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/$CONFIG_REPO/contents/ci/keys/google-gki-module-signing.pem" -o keys/google-gki.pem
+          fp="$(openssl x509 -in keys/google-gki.pem -noout -fingerprint -sha256 | cut -d= -f2)"
+          echo "Google GKI cert fingerprint: $fp" | tee reports/trusted-keys.txt
+          test "$fp" = "19:5A:66:07:EC:E2:CF:4D:01:85:A1:D7:1D:8C:45:1D:33:79:7B:24:98:CC:8B:EE:8D:7F:58:46:F2:EE:B2:07"
+          kernel-5.15/scripts/config --file out/.config --set-str SYSTEM_TRUSTED_KEYS "$GITHUB_WORKSPACE/keys/google-gki.pem"
+          echo "Deviation: CONFIG_SYSTEM_TRUSTED_KEYS += Google GKI public cert" | tee -a reports/trusted-keys.txt
+
+      - name: Reconcile configuration against the pinned source Kconfig
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp out/.config reports/config-before-olddefconfig.txt
+          make -C kernel-5.15 O="$GITHUB_WORKSPACE/out" \
+            ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- \
+            olddefconfig 2>&1 | tee reports/olddefconfig.log
+          diff -u reports/config-before-olddefconfig.txt out/.config \
+            > reports/config-olddefconfig.diff || true
+          cp out/.config reports/config-after-olddefconfig.txt
+          sha256sum out/.config | tee reports/config-after-sha256.txt
+          grep -qx 'CONFIG_MODULES=y' out/.config
+          grep -qx 'CONFIG_CC_IS_CLANG=y' out/.config
+          grep -qx 'CONFIG_LTO_CLANG_THIN=y' out/.config
+          grep -qx 'CONFIG_CFI_CLANG=y' out/.config
+          ! grep -q '^CONFIG_KSU=' out/.config
+          grep -qx 'CONFIG_MODULE_SIG_PROTECT=y' out/.config
+          grep -q '^CONFIG_SYSTEM_TRUSTED_KEYS="/' out/.config
+
+      - name: Add swap for the full-LTO vmlinux link
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The stock config uses CONFIG_LTO_CLANG_FULL + DEBUG_INFO/BTF; the single
+          # vmlinux.o LTO link exceeds the runner's 16 GB RAM and gets the VM killed.
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile
+          sudo fallocate -l 40G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          sudo sysctl -w vm.swappiness=100
+          { free -h; swapon --show; df -h /; } | tee reports/swap.txt
+
+      - name: Compile stock Image.gz with bounded memory use
+        shell: bash
+        run: |
+          set -euo pipefail
+          LINKER='ld.lld --threads=1'
+          {
+            echo "Build start: $(date -u)"
+            echo "Build target: Image.gz only"
+            echo "Parallel jobs: 2"
+            echo "Linker: $LINKER"
+            free -h
+            df -h "$GITHUB_WORKSPACE"
+          } | tee reports/build-start.txt
+
+          (
+            while true; do
+              {
+                echo "===== $(date -u) ====="
+                free -m
+                df -h "$GITHUB_WORKSPACE"
+                ps -eo pid,comm,rss,etime --sort=-rss | sed -n '1,12p'
+                if [ -r /sys/fs/cgroup/memory.events ]; then
+                  cat /sys/fs/cgroup/memory.events
+                fi
+              } >> reports/resource-heartbeat.log 2>&1
+              sleep 120
+            done
+          ) &
+          watch_pid=$!
+
+          set +e
+          timeout -s TERM -k 30s 330m \
+            make -C kernel-5.15 O="$GITHUB_WORKSPACE/out" \
+              ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- \
+              LD="$LINKER" -j2 Image.gz 2>&1 | tee reports/build.log
+          build_rc=${PIPESTATUS[0]}
+          set -e
+
+          kill "$watch_pid" 2>/dev/null || true
+          wait "$watch_pid" 2>/dev/null || true
+          {
+            echo "Image.gz compile exit status: $build_rc"
+            echo "Build end: $(date -u)"
+            free -h
+            df -h "$GITHUB_WORKSPACE"
+          } 2>&1 | tee reports/build-summary.txt
+          if [ "$build_rc" -ne 0 ]; then
+            if [ "$build_rc" -eq 124 ]; then
+              echo "Build exceeded the 330-minute command limit." | tee -a reports/build-summary.txt
+            fi
+            exit "$build_rc"
+          fi
+          test -s out/arch/arm64/boot/Image.gz
+          sha256sum out/arch/arm64/boot/Image.gz | tee reports/Image.gz.sha256
+          make -s -C kernel-5.15 O="$GITHUB_WORKSPACE/out" \
+            ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease | tee reports/kernelrelease.txt
+          test "$(cat reports/kernelrelease.txt)" = "$STOCK_KERNELRELEASE"
+
+      - name: Check exported-symbol CRCs against stock vendor-module requirements
+        shell: bash
+        env:
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -s out/vmlinux.symvers
+          mkdir -p kmi
+          for f in nevada-kmi-required-crcs.json nevada-kmi-v3-additional-required-crcs.json nevada-stock-all-export-crcs.json; do
+            curl -fsSL -H "Authorization: Bearer $PRIVATE_REPO_TOKEN" \
+              -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/$CONFIG_REPO/contents/ci/kmi/$f" -o "kmi/$f"
+          done
+          python3 - <<'PY'
+          import json, pathlib
+          req = {}
+          for f in ("nevada-kmi-required-crcs.json", "nevada-kmi-v3-additional-required-crcs.json", "nevada-stock-all-export-crcs.json"):
+              req.update(json.loads(pathlib.Path("kmi", f).read_text()))
+          built = {}
+          for line in pathlib.Path("out/vmlinux.symvers").read_text().splitlines():
+              parts = line.split("\t")
+              if len(parts) >= 2:
+                  built[parts[1]] = int(parts[0], 16)
+          missing, bad, ok = [], [], 0
+          for sym, crc in sorted(req.items()):
+              want = int(crc, 16)
+              if sym not in built:
+                  missing.append(sym)
+              elif built[sym] != want:
+                  bad.append(f"{sym}: stock {want:#010x} built {built[sym]:#010x}")
+              else:
+                  ok += 1
+          extra = sorted(set(built) - set(req))
+          lines = [f"Stock exports checked (all from stock Image): {len(req)}", f"Exports only in this build: {len(extra)}",
+                   f"Matching CRCs: {ok}",
+                   f"Missing from vmlinux exports: {len(missing)}",
+                   f"CRC mismatches: {len(bad)}"]
+          lines += ["MISSING " + m for m in missing] + ["MISMATCH " + b for b in bad]
+          lines.append("KMI CRC CHECK: " + ("PASS" if not missing and not bad else "FAIL"))
+          pathlib.Path("reports/kmi-crc-check.txt").write_text("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          if missing or bad:
+              raise SystemExit(1)
+          PY
+
+      - name: Repack into the stock boot.img with magiskboot (if stock boot.img is provided)
+        shell: bash
+        env:
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p repack
+          code="$(curl -sS -o repack/stock-boot.img -w '%{http_code}' \
+            -H "Authorization: Bearer $PRIVATE_REPO_TOKEN" -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/$CONFIG_REPO/contents/boot/stock-boot.img")"
+          if [ "$code" != "200" ]; then
+            echo "::notice::No boot/stock-boot.img in $CONFIG_REPO (HTTP $code); repack skipped."
+            echo "Repack skipped: stock boot.img not provided (HTTP $code)." | tee reports/repack.txt
+            rm -f repack/stock-boot.img
+            exit 0
+          fi
+          curl -fsSL -o repack/magisk.apk \
+            "https://github.com/topjohnwu/Magisk/releases/download/$MAGISK_TAG/Magisk-$MAGISK_TAG.apk"
+          echo "$MAGISK_APK_SHA256  repack/magisk.apk" | sha256sum -c -
+          unzip -p repack/magisk.apk lib/x86_64/libmagiskboot.so > repack/magiskboot
+          chmod +x repack/magiskboot
+          cd repack
+          ./magiskboot unpack stock-boot.img 2>&1 | tee ../reports/magiskboot-unpack.txt
+          test -f kernel
+          strings kernel | grep -m1 'Linux version' | tee ../reports/stock-boot-kernel-version.txt || true
+          cp ../out/arch/arm64/boot/Image kernel
+          ./magiskboot repack stock-boot.img boot-gki-nethunter.img 2>&1 | tee ../reports/magiskboot-repack.txt
+          test -s boot-gki-nethunter.img
+          {
+            sha256sum stock-boot.img boot-gki-nethunter.img
+            echo "Stock boot.img size: $(stat -c%s stock-boot.img)"
+            echo "Repacked size:       $(stat -c%s boot-gki-nethunter.img)"
+            echo "FLASH STATUS: NOT APPROVED. Test with fastboot boot first, keep stock boot.img to restore."
+          } | tee ../reports/repack.txt
+          rm -f stock-boot.img magisk.apk magiskboot
+
+      - name: Upload compile artifact and provenance reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEVADA-GKI-NETHUNTER-IMAGE-TEST-BOOT-FIRST
+          path: |
+            reports/
+            out/arch/arm64/boot/Image.gz
+            out/.config
+            out/Module.symvers
+            out/System.map
+            out/include/config/kernel.release
+            out/nethunter-modules/
+            out/vmlinux.symvers
+            repack/boot-gki-nethunter.img
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
