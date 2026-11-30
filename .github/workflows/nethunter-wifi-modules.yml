@@ -192,9 +192,9 @@ jobs:
           sed -i 's/^\tdefault y if (RT2X00_LIB=y && LEDS_CLASS=y).*/\tdefault n/' kernel-5.15/drivers/net/wireless/ralink/rt2x00/Kconfig
           ! grep -q 'select MAC80211_LEDS' kernel-5.15/drivers/net/wireless/ath/ath9k/Kconfig
           grep -A3 'config RT2X00_LIB_LEDS' kernel-5.15/drivers/net/wireless/ralink/rt2x00/Kconfig
-          # Options mirror the stock vendor cfg80211/mac80211 (no WEXT, no mesh, no LEDs, no mac80211 debugfs).
+          # Options mirror the stock vendor cfg80211/mac80211 (TESTMODE on: it changes cfg80211_ops/ieee80211_ops; no WEXT, mesh, LEDs, mac80211 debugfs).
           $C --disable TRIM_UNUSED_KSYMS --disable LTO_CLANG_FULL --enable LTO_CLANG_THIN \
-             --module CFG80211 --disable NL80211_TESTMODE --disable CFG80211_DEVELOPER_WARNINGS \
+             --module CFG80211 --enable NL80211_TESTMODE --disable CFG80211_DEVELOPER_WARNINGS \
              --enable CFG80211_DEFAULT_PS --disable CFG80211_DEBUGFS --enable CFG80211_CRDA_SUPPORT \
              --disable CFG80211_WEXT \
              --module MAC80211 --enable MAC80211_RC_MINSTREL --enable MAC80211_RC_DEFAULT_MINSTREL \
@@ -208,7 +208,7 @@ jobs:
              --enable WLAN_VENDOR_MEDIATEK --module MT7601U -k --module MT76x0U --module MT76x2U --disable MT76_LEDS \
              --enable WLAN_VENDOR_REALTEK --module RTL8XXXU --enable RTL8XXXU_UNTESTED \
              --module RTL8187 --disable RTL8187_LEDS --module RTL_CARDS --module RTL8192CU --disable RTLWIFI_DEBUG \
-             --module CARL9170 --disable CARL9170_LEDS --disable ZD1211RW
+             --disable CARL9170 --disable ZD1211RW --module EEPROM_93CX6
           make -C kernel-5.15 O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CROSS_COMPILE=aarch64-linux-gnu- olddefconfig >/dev/null
           grep -E '^CONFIG_(CFG80211|MAC80211|RT2|ATH|MT76|MT7601|RTL|CARL|LTO_CLANG|TRIM)' out/.config \
@@ -239,6 +239,24 @@ jobs:
           sed -i 's|return firmware_request_cache(dev->dev, MT7601U_FIRMWARE);|return 0; /* nevada: firmware_request_cache not exported by GKI */|' \
             $K/drivers/net/wireless/mediatek/mt7601u/mcu.c
           grep -n 'nevada:' $K/drivers/net/wireless/mediatek/mt7601u/mcu.c
+          # rfkill_pause_polling is not exported by GKI; wiphy_rfkill_stop_polling only pauses polling
+          python3 - <<'PY2'
+          import re, pathlib
+          p = pathlib.Path("kernel-5.15/include/net/cfg80211.h"); t = p.read_text()
+          t2 = re.sub(r"(static inline void wiphy_rfkill_stop_polling\(struct wiphy \*wiphy\)\s*\{)[^}]*\}",
+                      r"\1\n\t/* nevada: rfkill_pause_polling not exported by GKI */\n}", t, count=1)
+          assert t2 != t, "wiphy_rfkill_stop_polling not found"
+          p.write_text(t2)
+          # usb_get_urb is not exported by GKI; it is just kref_get + return
+          p = pathlib.Path("kernel-5.15/drivers/net/wireless/ath/ath9k/hif_usb.c"); t = p.read_text()
+          n = t.count("usb_get_urb(")
+          assert n > 0
+          t = t.replace("usb_get_urb(", "nevada_usb_get_urb(")
+          t = t.replace('#include "htc.h"', '#include "htc.h"\n\n/* nevada: usb_get_urb not exported by GKI */\nstatic inline struct urb *nevada_usb_get_urb(struct urb *u)\n{\n\tif (u)\n\t\tkref_get(&u->kref);\n\treturn u;\n}\n', 1)
+          assert "static inline struct urb *nevada_usb_get_urb" in t
+          p.write_text(t); print("usb_get_urb calls replaced:", n)
+          PY2
+          grep -n -A3 'static inline void wiphy_rfkill_stop_polling' $K/include/net/cfg80211.h
           git -C $K diff --stat | tee reports/source-fixups.txt
 
       - name: Optional NetHunter injection patch
@@ -273,12 +291,17 @@ jobs:
           # mac80211 and drivers import cfg80211 with the STOCK vendor CRCs so they load next to it.
           build mac80211 net/mac80211 "$V/vendor-cfg80211.symvers"
           M80="$K/net/mac80211/Module.symvers"
-          build ralink   drivers/net/wireless/ralink   "$V/vendor-cfg80211.symvers" "$M80"
+          # eeprom_93cx6 (rtl8187, rt2x00 PCI parts) is not in the stock kernel: ship it as a module
+          echo 'obj-m += eeprom_93cx6.o' > /tmp/Kbuild.eeprom
+          mkdir -p "$GITHUB_WORKSPACE/eeprom" && cp "$K/drivers/misc/eeprom/eeprom_93cx6.c" "$GITHUB_WORKSPACE/eeprom/" && cp /tmp/Kbuild.eeprom "$GITHUB_WORKSPACE/eeprom/Kbuild"
+          mk M="$GITHUB_WORKSPACE/eeprom" modules >> reports/module-build.txt 2>&1 && echo "OK eeprom_93cx6" | tee -a reports/module-status.txt || echo "FAIL eeprom_93cx6" | tee -a reports/module-status.txt
+          EE="$GITHUB_WORKSPACE/eeprom/Module.symvers"
+          build ralink   drivers/net/wireless/ralink   "$V/vendor-cfg80211.symvers" "$M80" "$EE"
           build ath      drivers/net/wireless/ath      "$V/vendor-cfg80211.symvers" "$M80"
           build mediatek drivers/net/wireless/mediatek "$V/vendor-cfg80211.symvers" "$M80"
-          build realtek  drivers/net/wireless/realtek  "$V/vendor-cfg80211.symvers" "$M80"
+          build realtek  drivers/net/wireless/realtek  "$V/vendor-cfg80211.symvers" "$M80" "$EE"
           mkdir -p out/nethunter-modules
-          find "$K/net/mac80211" "$K/drivers/net/wireless" -name '*.ko' -exec cp {} out/nethunter-modules/ \;
+          find "$K/net/mac80211" "$K/drivers/net/wireless" "$GITHUB_WORKSPACE/eeprom" -name '*.ko' -exec cp {} out/nethunter-modules/ \;
           mkdir -p out/cfg80211-crc-check && cp "$K/net/wireless/cfg80211.ko" out/cfg80211-crc-check/ 2>/dev/null || true
           ls -l out/nethunter-modules | tee reports/modules.txt
           grep -h 'undefined!' reports/module-build.txt | sed -E 's/.*"([^"]+)" \[.*\/([^/]+\.ko).*/\2 \1/' | sort -u | tee reports/unresolved.txt || true
