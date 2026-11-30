@@ -3,6 +3,10 @@ name: Nevada GKI (Google source) + NetHunter kernel build
 on:
   push:
     branches: [feat/gki-nethunter]
+    paths-ignore:
+      - .github/workflows/nethunter-wifi-modules.yml
+      - nethunter/**
+      - tools/**
   workflow_dispatch:
 
 permissions:

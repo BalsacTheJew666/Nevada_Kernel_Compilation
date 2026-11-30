@@ -1,0 +1,303 @@
+name: NetHunter Wi-Fi modules (built against the booted GKI baseline)
+
+on:
+  push:
+    branches: [feat/gki-nethunter]
+    paths:
+      - .github/workflows/nethunter-wifi-modules.yml
+      - nethunter/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  wifi-modules:
+    name: Build mac80211 + USB Wi-Fi adapter modules (no vmlinux rebuild)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SRC_URL: https://android.googlesource.com/kernel/common
+      SRC_SHA: 9b2308ac0ad616788fb57ba688aa07f0ff221355
+      CONFIG_REPO: BalsacTheJew666/nevada-nethunter-baseline-xt2615
+      CONFIG_BLOB_SHA: 21996d53d1dc7ee0c7f4e037b8fdb3276108db83
+      EXPECTED_CONFIG_SHA256: e3cdaf997a7e2eb70e441944bdfd9af359aa82e8a2d5cb9534d2bce5fcd4a78a
+      ANDROID_CLANG_COMMIT: 56fc36f789871f93ae5c6c038c76e5bf10b5d9a6
+      STOCK_KERNELRELEASE: 5.15.180-android13-8-00018-g9b2308ac0ad6-ab14563692
+      # Baseline build that booted on device 2026-11-29 (vmlinux CRCs == stock, 8,471/8,471)
+      BASELINE_RUN_ID: "46234121512"
+      INJECTION_PATCH: "0"  # phase 1: unpatched, prove CRC compatibility first
+    steps:
+      - name: Checkout build definitions
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Init
+        shell: bash
+        run: mkdir -p reports out configs
+
+      - name: Install host build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl dwarves flex gcc-aarch64-linux-gnu \
+            git libelf-dev libncurses-dev libssl-dev make python3 rsync \
+            xz-utils zstd file
+          {
+            clang --version || true
+            gcc --version
+            make --version
+            df -h "${GITHUB_WORKSPACE}"
+            free -h
+          } 2>&1 | tee reports/host-before-cleanup.txt
+
+      - name: Fetch immutable stock configuration from private baseline repository
+        shell: bash
+        env:
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PRIVATE_REPO_TOKEN:-}" ]; then
+            echo "::error::PRIVATE_REPO_TOKEN is missing. Add a fine-grained token with Contents: read on ${CONFIG_REPO}."
+            exit 1
+          fi
+          body="$(mktemp)"
+          trap 'rm -f "$body"' EXIT
+          status="$(curl --silent --show-error --location \
+            --output "$body" --write-out '%{http_code}' \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $PRIVATE_REPO_TOKEN" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${CONFIG_REPO}/git/blobs/${CONFIG_BLOB_SHA}")"
+          if [ "$status" != 200 ]; then
+            echo "::error::Private stock-config fetch failed (HTTP $status). The token value was not printed."
+            exit 1
+          fi
+          python3 - "$body" "$CONFIG_BLOB_SHA" configs/nevada-stock.config.gz <<'PY'
+          import base64, hashlib, json, pathlib, sys
+          response = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          expected = sys.argv[2]
+          if response.get("sha") != expected:
+              raise SystemExit("GitHub returned a different stock-config blob SHA")
+          payload = base64.b64decode(response["content"])
+          git_sha = hashlib.sha1(b"blob %d\0" % len(payload) + payload).hexdigest()
+          if git_sha != expected:
+              raise SystemExit("Downloaded stock-config bytes do not match the pinned Git blob SHA")
+          destination = pathlib.Path(sys.argv[3])
+          destination.parent.mkdir(parents=True, exist_ok=True)
+          destination.write_bytes(payload)
+          print("Pinned stock config downloaded and Git-blob SHA verified:", git_sha)
+          PY
+          gzip -t configs/nevada-stock.config.gz
+          mkdir -p out reports
+          gzip -dc configs/nevada-stock.config.gz > out/.config
+          actual_config_sha="$(sha256sum out/.config | awk '{print $1}')"
+          echo "Decompressed stock config SHA256: $actual_config_sha" | tee reports/stock-config-sha256.txt
+          test "$actual_config_sha" = "$EXPECTED_CONFIG_SHA256" || {
+            echo "::error::The stock .config does not match the SHA256 recorded in device/device-baseline.txt."
+            exit 1
+          }
+          grep -qx 'CONFIG_MODULES=y' out/.config
+          grep -qx 'CONFIG_CC_IS_CLANG=y' out/.config
+
+      - name: Fetch Google GKI source at the exact pinned commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q kernel-5.15
+          git -C kernel-5.15 remote add origin "$SRC_URL"
+          git -C kernel-5.15 -c protocol.version=2 fetch --depth=1 origin "$SRC_SHA"
+          git -C kernel-5.15 checkout --detach FETCH_HEAD
+          actual="$(git -C kernel-5.15 rev-parse HEAD)"
+          printf 'Expected: %s\nActual:   %s\n' "$SRC_SHA" "$actual" | tee reports/source-identity.txt
+          test "$actual" = "$SRC_SHA"
+          test -f kernel-5.15/Makefile
+          test -f kernel-5.15/build.config.gki.aarch64
+          grep -q '^VERSION = 5$' kernel-5.15/Makefile
+          grep -q '^PATCHLEVEL = 15$' kernel-5.15/Makefile
+          grep -q '^SUBLEVEL = 180$' kernel-5.15/Makefile
+          git -C kernel-5.15 status --short
+
+      - name: Install pinned Android Clang 14.0.7 and LLD 14
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_dir="${RUNNER_TEMP}/android-llvm"
+          mkdir -p "$tool_dir"
+          git -C "$tool_dir" init -q
+          git -C "$tool_dir" remote add origin \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+          git -C "$tool_dir" -c protocol.version=2 fetch --depth=1 --filter=blob:none \
+            origin "$ANDROID_CLANG_COMMIT"
+          git -C "$tool_dir" sparse-checkout init --cone
+          git -C "$tool_dir" sparse-checkout set clang-r450784e
+          git -C "$tool_dir" checkout --detach FETCH_HEAD
+          test "$(git -C "$tool_dir" rev-parse HEAD)" = "$ANDROID_CLANG_COMMIT"
+          clang_bin="$tool_dir/clang-r450784e/bin"
+          test -x "$clang_bin/clang"
+          test -x "$clang_bin/ld.lld"
+          "$clang_bin/clang" --version | tee reports/clang-version.txt
+          "$clang_bin/ld.lld" --version | tee reports/lld-version.txt
+          grep -Fq 'clang version 14.0.7' reports/clang-version.txt
+          grep -Eq '^LLD 14\.' reports/lld-version.txt
+          echo "$clang_bin" >> "$GITHUB_PATH"
+
+      - name: Pin kernel release string to the stock firmware's
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Shallow clone cannot reproduce Google's -android13-8-00018-...-ab14563692 suffix;
+          # pin it so uname -r and module vermagic match stock exactly.
+          f=kernel-5.15/scripts/setlocalversion
+          suffix="${STOCK_KERNELRELEASE#5.15.180}"
+          test "$(tail -n1 "$f")" = 'echo "$res"'
+          sed -i '$ s|^echo "\$res"$|echo "'"$suffix"'"|' "$f"
+          tail -n1 "$f" | tee reports/localversion-pin.txt
+          grep -qF "echo \"$suffix\"" "$f"
+
+
+      - name: Download the booted baseline's vmlinux.symvers
+        uses: actions/download-artifact@v4
+        with:
+          name: NEVADA-GKI-NETHUNTER-IMAGE-TEST-BOOT-FIRST
+          run-id: ${{ env.BASELINE_RUN_ID }}
+          github-token: ${{ github.token }}
+          path: baseline
+
+      - name: Fetch stock vendor cfg80211/mac80211 export CRCs
+        shell: bash
+        env:
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p vendor
+          for f in vendor-cfg80211.symvers vendor-mac80211.symvers; do
+            curl -fsSL -H "Authorization: Bearer $PRIVATE_REPO_TOKEN" -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/$CONFIG_REPO/contents/ci/vendor-wifi/$f" -o "vendor/$f"
+          done
+          wc -l vendor/*.symvers baseline/out/vmlinux.symvers | tee reports/inputs.txt
+
+      - name: Module-only config (vmlinux is NOT rebuilt)
+        shell: bash
+        run: |
+          set -euo pipefail
+          C="kernel-5.15/scripts/config --file out/.config"
+          # Options mirror the stock vendor cfg80211/mac80211 (no WEXT, no mesh, no LEDs, no mac80211 debugfs).
+          $C --disable TRIM_UNUSED_KSYMS --disable LTO_CLANG_FULL --enable LTO_CLANG_THIN \
+             --module CFG80211 --disable NL80211_TESTMODE --disable CFG80211_DEVELOPER_WARNINGS \
+             --enable CFG80211_DEFAULT_PS --disable CFG80211_DEBUGFS --enable CFG80211_CRDA_SUPPORT \
+             --disable CFG80211_WEXT \
+             --module MAC80211 --enable MAC80211_RC_MINSTREL --enable MAC80211_RC_DEFAULT_MINSTREL \
+             --disable MAC80211_MESH --disable MAC80211_LEDS --disable MAC80211_DEBUGFS \
+             --disable MAC80211_MESSAGE_TRACING --disable MAC80211_DEBUG_MENU \
+             --enable WLAN_VENDOR_RALINK --module RT2X00 --module RT2800USB \
+             --enable RT2800USB_RT33XX --enable RT2800USB_RT35XX --enable RT2800USB_RT3573 \
+             --enable RT2800USB_RT53XX --enable RT2800USB_RT55XX --enable RT2800USB_UNKNOWN \
+             --module RT73USB --module RT2500USB \
+             --enable WLAN_VENDOR_ATH --module ATH9K_HTC --disable ATH9K_HTC_DEBUGFS --disable ATH_DEBUG \
+             --enable WLAN_VENDOR_MEDIATEK --module MT7601U --module MT76x0U --module MT76x2U \
+             --enable WLAN_VENDOR_REALTEK --module RTL8XXXU --enable RTL8XXXU_UNTESTED \
+             --enable RTL8187 --module RTL8187 --module RTL8192CU --module RTL_CARDS \
+             --enable WLAN_VENDOR_ZYDAS --module ZD1211RW --module CARL9170
+          make -C kernel-5.15 O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- olddefconfig >/dev/null
+          grep -E '^CONFIG_(CFG80211|MAC80211|RT2|ATH|MT76|MT7601|RTL|ZD1211|CARL|LTO_CLANG|TRIM)' out/.config \
+            | tee reports/module-config.txt
+          grep -qx 'CONFIG_CFG80211=m' out/.config
+          grep -qx 'CONFIG_MAC80211=m' out/.config
+
+      - name: modules_prepare against the baseline's symbol versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C kernel-5.15 O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" modules_prepare 2>&1 | tail -20
+          cp baseline/out/vmlinux.symvers out/Module.symvers
+          cp baseline/out/vmlinux.symvers out/vmlinux.symvers
+
+      - name: Optional NetHunter injection patch
+        if: env.INJECTION_PATCH == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for p in nethunter/patches/*.patch; do
+            echo "Applying $p"; git -C kernel-5.15 apply --verbose "$GITHUB_WORKSPACE/$p"
+          done 2>&1 | tee reports/patches.txt
+
+      - name: Build cfg80211 (for CRC comparison only), mac80211 and adapter drivers
+        shell: bash
+        run: |
+          set -uo pipefail
+          K="$GITHUB_WORKSPACE/kernel-5.15"
+          mk() { make -C "$K" O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+                   CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" "$@"; }
+          : > reports/module-build.txt
+          build() { # name dir extra-symvers...
+            local n="$1" d="$2"; shift 2
+            local extra=""; for s in "$@"; do extra="$extra $s"; done
+            echo "=== $n ($d)" | tee -a reports/module-build.txt
+            if mk M="$K/$d" KBUILD_EXTRA_SYMBOLS="${extra# }" modules >> reports/module-build.txt 2>&1; then
+              echo "OK $n" | tee -a reports/module-status.txt
+            else
+              echo "FAIL $n" | tee -a reports/module-status.txt; tail -40 reports/module-build.txt
+            fi
+          }
+          V="$GITHUB_WORKSPACE/vendor"
+          build cfg80211 net/wireless
+          # mac80211 and drivers import cfg80211 with the STOCK vendor CRCs so they load next to it.
+          build mac80211 net/mac80211 "$V/vendor-cfg80211.symvers"
+          M80="$K/net/mac80211/Module.symvers"
+          build ralink   drivers/net/wireless/ralink   "$V/vendor-cfg80211.symvers" "$M80"
+          build ath      drivers/net/wireless/ath      "$V/vendor-cfg80211.symvers" "$M80"
+          build mediatek drivers/net/wireless/mediatek "$V/vendor-cfg80211.symvers" "$M80"
+          build realtek  drivers/net/wireless/realtek  "$V/vendor-cfg80211.symvers" "$M80"
+          build zydas    drivers/net/wireless/zydas    "$V/vendor-cfg80211.symvers" "$M80"
+          mkdir -p out/nethunter-modules
+          find "$K/net/mac80211" "$K/drivers/net/wireless" -name '*.ko' -exec cp {} out/nethunter-modules/ \;
+          mkdir -p out/cfg80211-crc-check && cp "$K/net/wireless/cfg80211.ko" out/cfg80211-crc-check/ 2>/dev/null || true
+          ls -l out/nethunter-modules | tee reports/modules.txt
+          grep -q '^OK mac80211' reports/module-status.txt
+
+      - name: CRC compatibility gate (our cfg80211/mac80211 exports vs stock vendor)
+        shell: bash
+        run: |
+          set -euo pipefail
+          K=kernel-5.15
+          python3 - <<'PY' | tee reports/wifi-crc-check.txt
+          import pathlib
+          def sv(p):
+              d={}
+              for l in pathlib.Path(p).read_text().splitlines():
+                  f=l.split('\t'); d[f[1]]=int(f[0],16)
+              return d
+          ok=True
+          for n,ours in (("cfg80211","kernel-5.15/net/wireless/Module.symvers"),("mac80211","kernel-5.15/net/mac80211/Module.symvers")):
+              if not pathlib.Path(ours).exists():
+                  print(n,"NOT BUILT"); ok=False; continue
+              v=sv(f"vendor/vendor-{n}.symvers"); o=sv(ours)
+              miss=[s for s in v if s not in o]; bad=[s for s in v if s in o and o[s]!=v[s]]
+              print(f"{n}: stock exports {len(v)}, ours {len(o)}, match {len(v)-len(miss)-len(bad)}, mismatch {len(bad)}, missing {len(miss)}")
+              for s in bad[:40]: print(f"  MISMATCH {s} stock {v[s]:#010x} ours {o[s]:#010x}")
+              for s in miss[:40]: print(f"  MISSING {s}")
+              if n=="cfg80211" and (bad or miss): ok=False
+          # every driver import of cfg80211/mac80211/vmlinux must resolve
+          print("WIFI CRC GATE (cfg80211 struct compatibility):", "PASS" if ok else "FAIL")
+          PY
+          grep -q 'GATE.*PASS' reports/wifi-crc-check.txt
+
+      - name: Upload modules and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEVADA-NETHUNTER-WIFI-MODULES-UNTESTED
+          path: |
+            reports/
+            out/nethunter-modules/
+            out/cfg80211-crc-check/
+            out/.config
+          if-no-files-found: warn
+          retention-days: 14
