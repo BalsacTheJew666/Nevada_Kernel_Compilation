@@ -186,6 +186,12 @@ jobs:
         run: |
           set -euo pipefail
           C="kernel-5.15/scripts/config --file out/.config"
+          # Stock GKI does not export led_trigger_blink / led_classdev_suspend/resume, so LED
+          # triggers must stay off. ATH9K(_HTC) selects MAC80211_LEDS and RT2X00_LIB_LEDS has no prompt.
+          sed -i '/select MAC80211_LEDS if/d' kernel-5.15/drivers/net/wireless/ath/ath9k/Kconfig
+          sed -i 's/^\tdefault y if (RT2X00_LIB=y && LEDS_CLASS=y).*/\tdefault n/' kernel-5.15/drivers/net/wireless/ralink/rt2x00/Kconfig
+          ! grep -q 'select MAC80211_LEDS' kernel-5.15/drivers/net/wireless/ath/ath9k/Kconfig
+          grep -A3 'config RT2X00_LIB_LEDS' kernel-5.15/drivers/net/wireless/ralink/rt2x00/Kconfig
           # Options mirror the stock vendor cfg80211/mac80211 (no WEXT, no mesh, no LEDs, no mac80211 debugfs).
           $C --disable TRIM_UNUSED_KSYMS --disable LTO_CLANG_FULL --enable LTO_CLANG_THIN \
              --module CFG80211 --disable NL80211_TESTMODE --disable CFG80211_DEVELOPER_WARNINGS \
@@ -209,7 +215,7 @@ jobs:
             | tee reports/module-config.txt
           grep -qx 'CONFIG_CFG80211=m' out/.config
           grep -qx 'CONFIG_MAC80211=m' out/.config
-          ! grep -q '^CONFIG_MAC80211_LEDS=y' out/.config
+          if grep -qE '^CONFIG_(MAC80211|RT2X00_LIB)_LEDS=y' out/.config; then echo "::error::LED triggers still enabled"; exit 1; fi
           grep -qx 'CONFIG_MT76x0U=m' out/.config
 
       - name: modules_prepare against the baseline's symbol versions
