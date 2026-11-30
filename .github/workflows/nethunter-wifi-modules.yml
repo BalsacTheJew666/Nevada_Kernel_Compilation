@@ -197,18 +197,20 @@ jobs:
              --enable WLAN_VENDOR_RALINK --module RT2X00 --module RT2800USB \
              --enable RT2800USB_RT33XX --enable RT2800USB_RT35XX --enable RT2800USB_RT3573 \
              --enable RT2800USB_RT53XX --enable RT2800USB_RT55XX --enable RT2800USB_UNKNOWN \
-             --module RT73USB --module RT2500USB \
-             --enable WLAN_VENDOR_ATH --module ATH9K_HTC --disable ATH9K_HTC_DEBUGFS --disable ATH_DEBUG \
-             --enable WLAN_VENDOR_MEDIATEK --module MT7601U --module MT76x0U --module MT76x2U \
+             --module RT2500USB --disable RT73USB --disable RT2X00_LIB_LEDS \
+             --enable WLAN_VENDOR_ATH --module ATH9K_HTC --disable ATH9K_HTC_DEBUGFS --disable ATH_DEBUG --disable CARL9170_LEDS \
+             --enable WLAN_VENDOR_MEDIATEK --module MT7601U -k --module MT76x0U --module MT76x2U --disable MT76_LEDS \
              --enable WLAN_VENDOR_REALTEK --module RTL8XXXU --enable RTL8XXXU_UNTESTED \
-             --enable RTL8187 --module RTL8187 --module RTL8192CU --module RTL_CARDS \
-             --enable WLAN_VENDOR_ZYDAS --module ZD1211RW --module CARL9170
+             --module RTL8187 --disable RTL8187_LEDS --module RTL_CARDS --module RTL8192CU --disable RTLWIFI_DEBUG \
+             --module CARL9170 --disable CARL9170_LEDS --disable ZD1211RW
           make -C kernel-5.15 O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CROSS_COMPILE=aarch64-linux-gnu- olddefconfig >/dev/null
-          grep -E '^CONFIG_(CFG80211|MAC80211|RT2|ATH|MT76|MT7601|RTL|ZD1211|CARL|LTO_CLANG|TRIM)' out/.config \
+          grep -E '^CONFIG_(CFG80211|MAC80211|RT2|ATH|MT76|MT7601|RTL|CARL|LTO_CLANG|TRIM)' out/.config \
             | tee reports/module-config.txt
           grep -qx 'CONFIG_CFG80211=m' out/.config
           grep -qx 'CONFIG_MAC80211=m' out/.config
+          ! grep -q '^CONFIG_MAC80211_LEDS=y' out/.config
+          grep -qx 'CONFIG_MT76x0U=m' out/.config
 
       - name: modules_prepare against the baseline's symbol versions
         shell: bash
@@ -218,6 +220,20 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" modules_prepare 2>&1 | tail -20
           cp baseline/out/vmlinux.symvers out/Module.symvers
           cp baseline/out/vmlinux.symvers out/vmlinux.symvers
+
+      - name: Source fixups for out-of-tree module builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          K=kernel-5.15
+          # rtl8187 uses $(srctree)/$(src), which breaks when M= is an absolute path
+          sed -i 's|-I \$(srctree)/\$(src)/..|-I $(src)/..|' $K/drivers/net/wireless/realtek/rtl818x/rtl8187/Makefile
+          grep -n ccflags $K/drivers/net/wireless/realtek/rtl818x/rtl8187/Makefile
+          # firmware_request_cache is not exported by the stock GKI kernel; it only pre-caches fw for resume
+          sed -i 's|return firmware_request_cache(dev->dev, MT7601U_FIRMWARE);|return 0; /* nevada: firmware_request_cache not exported by GKI */|' \
+            $K/drivers/net/wireless/mediatek/mt7601u/mcu.c
+          grep -n 'nevada:' $K/drivers/net/wireless/mediatek/mt7601u/mcu.c
+          git -C $K diff --stat | tee reports/source-fixups.txt
 
       - name: Optional NetHunter injection patch
         if: env.INJECTION_PATCH == '1'
@@ -255,11 +271,11 @@ jobs:
           build ath      drivers/net/wireless/ath      "$V/vendor-cfg80211.symvers" "$M80"
           build mediatek drivers/net/wireless/mediatek "$V/vendor-cfg80211.symvers" "$M80"
           build realtek  drivers/net/wireless/realtek  "$V/vendor-cfg80211.symvers" "$M80"
-          build zydas    drivers/net/wireless/zydas    "$V/vendor-cfg80211.symvers" "$M80"
           mkdir -p out/nethunter-modules
           find "$K/net/mac80211" "$K/drivers/net/wireless" -name '*.ko' -exec cp {} out/nethunter-modules/ \;
           mkdir -p out/cfg80211-crc-check && cp "$K/net/wireless/cfg80211.ko" out/cfg80211-crc-check/ 2>/dev/null || true
           ls -l out/nethunter-modules | tee reports/modules.txt
+          grep -h 'undefined!' reports/module-build.txt | sed -E 's/.*"([^"]+)" \[.*\/([^/]+\.ko).*/\2 \1/' | sort -u | tee reports/unresolved.txt || true
           grep -q '^OK mac80211' reports/module-status.txt
 
       - name: CRC compatibility gate (our cfg80211/mac80211 exports vs stock vendor)
